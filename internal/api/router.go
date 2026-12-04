@@ -10,12 +10,16 @@ import (
 	"strings"
 
 	"github.com/wgpsec/context1337/internal/auth"
+	"github.com/wgpsec/context1337/internal/calllog"
 	"github.com/wgpsec/context1337/internal/usage"
 )
 
 type UsageEndpoint struct {
 	Collector *usage.Collector
 }
+
+// History is the process-wide call recorder, set by main before NewRouter.
+var History *calllog.Recorder
 
 // recoverMiddleware turns a handler panic into an explicit 500.
 //
@@ -91,8 +95,32 @@ func NewRouter(db *sql.DB, dataDir string, store *auth.Store, mcpHandler http.Ha
 	} else {
 		mux.HandleFunc("GET /api/usage", http.NotFound)
 	}
+	// Call history names which key ran which query, so like /api/usage it is
+	// operator data: write keys only, and unavailable while auth is disabled.
+	if History != nil {
+		mux.Handle("GET /api/history", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !store.Enabled() {
+				http.NotFound(w, r)
+				return
+			}
+			handleHistory(History).ServeHTTP(w, r)
+		}))
+	} else {
+		mux.HandleFunc("GET /api/history", http.NotFound)
+	}
+	if History != nil {
+		mux.Handle("GET /api/history/usage", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !store.Enabled() {
+				http.NotFound(w, r)
+				return
+			}
+			handleHistoryUsage(History).ServeHTTP(w, r)
+		}))
+	} else {
+		mux.HandleFunc("GET /api/history/usage", http.NotFound)
+	}
 	if strings.TrimSpace(adminKey) != "" {
-		admin := newAdminServer(db, store, adminKey, collector)
+		admin := newAdminServer(db, store, adminKey, collector, History)
 		mux.Handle("/admin", admin)
 		mux.Handle("/admin/", admin)
 	}

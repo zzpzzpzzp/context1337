@@ -2,6 +2,7 @@ package usage
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -9,10 +10,23 @@ import (
 
 type collectorContextKey struct{}
 
+// RequestMeta carries transport-level facts the tool layer cannot see: the MCP
+// tool handler only receives the Go context, not the *http.Request.
+type RequestMeta struct {
+	SessionID    string
+	ClientFamily string
+	RemoteAddr   string
+	ToolMode     string
+}
+
+type requestMetaKey struct{}
+
+func RequestMetaFromContext(ctx context.Context) RequestMeta {
+	meta, _ := ctx.Value(requestMetaKey{}).(RequestMeta)
+	return meta
+}
+
 func (c *Collector) WrapMCP(next http.Handler) http.Handler {
-	if c == nil {
-		return next
-	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		writer := &responseWriter{ResponseWriter: w}
@@ -24,10 +38,28 @@ func (c *Collector) WrapMCP(next http.Handler) http.Handler {
 			}
 			c.finishHTTPRequest(statusCode, normalizeClientFamily(r.UserAgent()), time.Since(start), writer.bytesWritten)
 		}()
+		meta := RequestMeta{
+			SessionID:    r.Header.Get("Mcp-Session-Id"),
+			ClientFamily: normalizeClientFamily(r.UserAgent()),
+			RemoteAddr:   remoteHost(r.RemoteAddr),
+			ToolMode:     r.Header.Get("X-Tool-Mode"),
+		}
 		requestContext := context.WithValue(r.Context(), collectorContextKey{}, c)
+		requestContext = context.WithValue(requestContext, requestMetaKey{}, meta)
 		next.ServeHTTP(writer, r.WithContext(requestContext))
 	})
 }
+
+func remoteHost(addr string) string {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		return host
+	}
+	return addr
+}
+
+// ClientFamily is the exported form of normalizeClientFamily for callers that
+// only have a raw User-Agent string (e.g. the call-history recorder).
+func ClientFamily(userAgent string) string { return normalizeClientFamily(userAgent) }
 
 func FromContext(ctx context.Context) *Collector {
 	collector, _ := ctx.Value(collectorContextKey{}).(*Collector)

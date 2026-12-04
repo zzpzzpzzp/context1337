@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"github.com/wgpsec/context1337/internal/api"
 	"github.com/wgpsec/context1337/internal/auth"
 	"github.com/wgpsec/context1337/internal/buildinfo"
+	"github.com/wgpsec/context1337/internal/calllog"
 	"github.com/wgpsec/context1337/internal/config"
 	"github.com/wgpsec/context1337/internal/fts"
 	mcphandler "github.com/wgpsec/context1337/internal/mcp"
@@ -138,6 +140,17 @@ func serveCmd() *cobra.Command {
 				cfg.NucleiMinSeverity = nucleiMinSeverity
 			}
 
+			// Call history. The database lives under <dataDir>/runtime (the same
+			// volume as runtime.db) so it survives container restarts; when it is
+			// missing, Open creates it. There is deliberately no config switch.
+			historyRec, err := calllog.Open(filepath.Join(cfg.DataDir, "runtime", "history.db"))
+			if err != nil {
+				return fmt.Errorf("init call history: %w", err)
+			}
+			defer historyRec.Close()
+			mcphandler.CallLog = historyRec
+			api.History = historyRec
+
 			// Benchmark logging
 			if benchmark {
 				logDir := filepath.Join(cfg.DataDir, "benchmark")
@@ -183,6 +196,7 @@ func serveCmd() *cobra.Command {
 			}
 
 			usageCollector := usage.NewCollector()
+			go recordUsageSnapshots(usageCollector, historyRec)
 			mcpHandler := mcphandler.NewMCPServer(db, cfg.DataDir, mcphandler.ToolMode(toolMode), cfg.MCPSessionTimeout, usageCollector)
 			if err := auth.RequireIndependentAdminKey(store, cfg.AdminKey); err != nil {
 				return err
@@ -245,4 +259,88 @@ func serveCmd() *cobra.Command {
 	cmd.Flags().StringVar(&nucleiDir, "nuclei-dir", "", "Path to nuclei-templates repo root (enables supported vulnerability templates when set)")
 	cmd.Flags().StringVar(&nucleiMinSeverity, "nuclei-min-severity", "high", "Minimum severity for nuclei vulnerability import: critical|high|medium|low")
 	return cmd
+}
+
+// recordUsageSnapshots periodically persists a cumulative usage summary. The
+// collector resets on every restart, so the previous snapshot is used as the
+// base: total = base + counters-since-start. The collector and /api/usage keep
+// their original (since-start) behaviour.
+func recordUsageSnapshots(collector *usage.Collector, rec *calllog.Recorder) {
+	if collector == nil || rec == nil {
+		return
+	}
+	base := loadUsageBase(rec)
+	save := func() {
+		snap := collector.Snapshot()
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return
+		}
+		var m map[string]interface{}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return
+		}
+		setUsageNum(m, "mcp_http", "requests_total", base.requests+snap.MCPHTTP.RequestsTotal)
+		setUsageNum(m, "tools", "calls_total", base.calls+snap.Tools.CallsTotal)
+		setUsageNum(m, "search", "queries_total", base.queries+snap.Search.QueriesTotal)
+		setUsageNum(m, "search", "zero_result_total", base.zeroResults+snap.Search.ZeroResultTotal)
+		out, err := json.Marshal(m)
+		if err != nil {
+			return
+		}
+		if err := rec.RecordUsage("", out); err != nil {
+			log.Printf("call history: record usage snapshot: %v", err)
+		}
+	}
+	save()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for range ticker.C {
+		save()
+	}
+}
+
+type usageTotals struct {
+	requests    uint64
+	calls       uint64
+	queries     uint64
+	zeroResults uint64
+}
+
+// loadUsageBase reads the totals from the previously stored snapshot.
+func loadUsageBase(rec *calllog.Recorder) usageTotals {
+	items, err := rec.ListUsage(1)
+	if err != nil || len(items) == 0 {
+		return usageTotals{}
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal([]byte(items[0].Data), &m); err != nil {
+		return usageTotals{}
+	}
+	return usageTotals{
+		requests:    usageNum(m, "mcp_http", "requests_total"),
+		calls:       usageNum(m, "tools", "calls_total"),
+		queries:     usageNum(m, "search", "queries_total"),
+		zeroResults: usageNum(m, "search", "zero_result_total"),
+	}
+}
+
+func setUsageNum(root map[string]interface{}, section, key string, value uint64) {
+	sec, ok := root[section].(map[string]interface{})
+	if !ok {
+		sec = map[string]interface{}{}
+		root[section] = sec
+	}
+	sec[key] = value
+}
+
+func usageNum(root map[string]interface{}, section, key string) uint64 {
+	sec, ok := root[section].(map[string]interface{})
+	if !ok {
+		return 0
+	}
+	if v, ok := sec[key].(float64); ok && v > 0 {
+		return uint64(v)
+	}
+	return 0
 }

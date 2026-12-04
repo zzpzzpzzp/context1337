@@ -26,6 +26,7 @@ COPY --from=nuclei-templates-git /nuclei-templates/http/ /http/
 
 # ---- Stage 1: Build FTS5 index with Python + jieba ----
 FROM python:3.12-slim AS indexer
+ENV PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 RUN pip install --no-cache-dir jieba pyyaml
 COPY --from=aboutsecurity / /src/AboutSecurity/
 COPY build/build_index.py build/security_dict.txt /src/build/
@@ -38,6 +39,7 @@ RUN mkdir -p /artifacts && python /src/build/build_index.py \
 FROM golang:1.25-bookworm AS builder
 WORKDIR /src
 COPY go.mod go.sum ./
+ENV GOPROXY=https://goproxy.cn,direct
 RUN go mod download
 COPY . .
 RUN mkdir -p /artifacts && CGO_ENABLED=1 GOOS=linux go build -tags "fts5 sqlite_json" -ldflags="-s -w" -o /artifacts/absec ./cmd/absec/

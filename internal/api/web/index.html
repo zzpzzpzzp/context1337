@@ -104,6 +104,7 @@
       <button data-view="overview">总览</button>
       <button data-view="resources">资源</button>
       <button data-view="usage">用量</button>
+      <button data-view="history">调用历史</button>
       <div style="flex:1"></div>
       <button id="logout">退出</button>
     </nav>
@@ -158,6 +159,34 @@
         <div class="grid" id="usage-stats"></div>
         <h1 style="margin-top:24px">零结果查询</h1>
         <table><thead><tr><th>Query</th><th>Type</th><th>Calls</th><th>Zero</th></tr></thead><tbody id="zero-rows"></tbody></table>
+      </section>
+      <section id="view-history" class="hidden">
+        <h1>调用历史 <span class="muted" id="h-usage-meta" style="font-size:13px;font-weight:400;margin-left:12px">用量快照（最新）</span></h1>
+        <div class="grid" id="h-usage-stats"></div>
+        <h1 style="margin-top:24px">调用明细</h1>
+        <div class="filters">
+          <select id="h-tool">
+            <option value="">全部工具</option>
+            <option>search_security</option><option>get_security_detail</option><option>read_security_file</option>
+            <option>search_skill</option><option>search_dicts</option><option>search_payload</option><option>search_vuln</option>
+            <option>list_skills</option><option>list_dicts</option><option>list_payloads</option><option>list_vulns</option>
+            <option>get_skill</option><option>get_dict</option><option>get_payload</option><option>get_vuln</option>
+          </select>
+          <select id="h-ok">
+            <option value="">全部结果</option><option value="true">成功</option><option value="false">失败</option>
+          </select>
+          <input type="datetime-local" id="h-since" title="起始时间（东八区 UTC+8）">
+          <input type="datetime-local" id="h-until" title="结束时间（东八区 UTC+8）">
+          <select id="h-principal"><option value="">全部 Key</option></select>
+          <button class="primary" id="h-search">查询</button>
+          <button id="h-prev">上一页</button>
+          <button id="h-next">下一页</button>
+        </div>
+        <p class="muted" id="h-meta"></p>
+        <table>
+          <thead><tr><th>#</th><th>时间(东八区)</th><th>工具</th><th>结果</th><th>耗时ms</th><th>字节</th><th>条数</th><th>Key</th><th>Session</th><th>入参</th></tr></thead>
+          <tbody id="h-rows"></tbody>
+        </table>
       </section>
     </main>
   </section>
@@ -267,13 +296,14 @@
     document.querySelectorAll("nav button[data-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("nav button[data-view]").forEach((b) => b.classList.toggle("active", b === btn));
-        ["keys", "overview", "resources", "usage"].forEach((name) => {
+        ["keys", "overview", "resources", "usage", "history"].forEach((name) => {
           $("view-" + name).classList.toggle("hidden", name !== btn.dataset.view);
         });
         if (btn.dataset.view === "keys") loadKeys();
         if (btn.dataset.view === "overview") loadOverview();
         if (btn.dataset.view === "resources") loadResources();
         if (btn.dataset.view === "usage") loadUsage();
+        if (btn.dataset.view === "history") { loadHistoryKeys(); loadHistory(); }
       });
     });
 
@@ -569,6 +599,112 @@
         $("zero-rows").innerHTML = `<tr><td colspan="4" class="muted">${escapeHtml(err.message)}</td></tr>`;
       }
     }
+
+    // Display a stored UTC timestamp (YYYY-MM-DDTHH:MM:SS.sssZ) as UTC+8.
+    function fmtCst(ts) {
+      if (!ts) return "";
+      const d = new Date(ts);
+      if (isNaN(d.getTime())) return ts;
+      const t = new Date(d.getTime() + 8 * 3600 * 1000);
+      const p = (n) => String(n).padStart(2, "0");
+      return `${t.getUTCFullYear()}-${p(t.getUTCMonth() + 1)}-${p(t.getUTCDate())} ${p(t.getUTCHours())}:${p(t.getUTCMinutes())}:${p(t.getUTCSeconds())}`;
+    }
+
+    // Interpret a datetime-local value as UTC+8 and convert it to the fixed-width
+    // UTC form stored in call_history (independent of the browser timezone).
+    function cstToUtcNano(value) {
+      if (!value) return "";
+      const m = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?/);
+      if (!m) return "";
+      const ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4] - 8, +m[5], +(m[6] || 0));
+      const d = new Date(ms);
+      if (isNaN(d.getTime())) return "";
+      return d.toISOString().replace(/\.(\d{3})Z$/, ".$1000000Z");
+    }
+
+    async function loadHistoryKeys() {
+      const sel = $("h-principal");
+      if (!sel) return;
+      const current = sel.value;
+      try {
+        const data = await api("/keys");
+        const options = ['<option value="">全部 Key</option>'];
+        (data.keys || []).forEach((k) => options.push(`<option value="${escapeHtml(k.id)}">${escapeHtml(k.id)}</option>`));
+        sel.innerHTML = options.join("");
+        sel.value = [...sel.options].some((o) => o.value === current) ? current : "";
+      } catch (e) { /* keep default */ }
+    }
+
+    const H_PAGE = 10;
+    let historyOffset = 0;
+
+    async function loadHistory() {
+      const params = new URLSearchParams();
+      if ($("h-tool").value) params.set("tool", $("h-tool").value);
+      if ($("h-ok").value) params.set("ok", $("h-ok").value);
+      if ($("h-principal").value) params.set("principal", $("h-principal").value);
+      const since = cstToUtcNano($("h-since").value);
+      if (since) params.set("since", since);
+      const until = cstToUtcNano($("h-until").value);
+      if (until) params.set("until", until);
+      params.set("limit", String(H_PAGE));
+      params.set("offset", String(historyOffset));
+      const data = await api("/history?" + params.toString());
+      const total = data.total || 0;
+      const from = total === 0 ? 0 : historyOffset + 1;
+      const to = Math.min(historyOffset + (data.items || []).length, total);
+      $("h-meta").textContent = `共 ${total} 条 · ${from}-${to} · 丢弃 ${data.dropped || 0}`;
+      $("h-prev").disabled = historyOffset <= 0;
+      $("h-next").disabled = historyOffset + H_PAGE >= total;
+      $("h-rows").innerHTML = (data.items || []).map((x, i) => `
+        <tr>
+          <td>${historyOffset + i + 1}</td>
+          <td>${escapeHtml(fmtCst(x.ts))}</td>
+          <td>${escapeHtml(x.tool)}</td>
+          <td><span class="tag ${x.ok ? "" : "off"}">${x.ok ? "成功" : "失败"}</span></td>
+          <td>${x.duration_ms ?? ""}</td>
+          <td>${x.response_bytes ?? ""}</td>
+          <td>${x.response_items ?? ""}</td>
+          <td>${escapeHtml(x.principal_id || "")}</td>
+          <td>${escapeHtml(x.session_id || "")}</td>
+          <td><span title="${escapeHtml(x.arg_json || "")}">${escapeHtml((x.arg_json || "").slice(0, 80))}</span></td>
+        </tr>
+      `).join("") || `<tr><td colspan="10" class="muted">暂无调用记录</td></tr>`;
+      loadUsageSnapshots();
+    }
+    async function loadUsageSnapshots() {
+      try {
+        const data = await api("/history/usage?limit=1");
+        const items = data.items || [];
+        if (!items.length) {
+          $("h-usage-meta").textContent = "用量快照（最新）：暂无数据";
+          $("h-usage-stats").innerHTML = "";
+          return;
+        }
+        const s = items[0];
+        let m = {};
+        try { m = JSON.parse(s.data || "{}"); } catch (e) { m = {}; }
+        const http = m.mcp_http || {};
+        const mcp = m.mcp || {};
+        const tools = m.tools || {};
+        const search = m.search || {};
+        $("h-usage-meta").textContent = "用量快照（最新）：" + fmtCst(s.ts);
+        $("h-usage-stats").innerHTML = [
+          ["MCP 请求", http.requests_total || 0],
+          ["活跃会话", mcp.active_sessions || 0],
+          ["工具调用", tools.calls_total || 0],
+          ["搜索次数", search.queries_total || 0],
+          ["零结果", search.zero_result_total || 0],
+        ].map(([k, v]) => `<div class="stat"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+      } catch (e) {
+        $("h-usage-meta").textContent = "用量快照（最新）：" + e.message;
+        $("h-usage-stats").innerHTML = "";
+      }
+    }
+
+    $("h-search").addEventListener("click", () => { historyOffset = 0; loadHistory().catch(console.error); });
+    $("h-prev").addEventListener("click", () => { historyOffset = Math.max(0, historyOffset - H_PAGE); loadHistory().catch(console.error); });
+    $("h-next").addEventListener("click", () => { historyOffset += H_PAGE; loadHistory().catch(console.error); });
 
     function escapeHtml(value) {
       return String(value || "").replace(/[&<>"']/g, (c) => ({

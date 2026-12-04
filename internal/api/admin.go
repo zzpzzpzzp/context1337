@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/wgpsec/context1337/internal/auth"
+	"github.com/wgpsec/context1337/internal/calllog"
 	"github.com/wgpsec/context1337/internal/usage"
 )
 
@@ -29,11 +30,12 @@ type adminServer struct {
 	store     *auth.Store
 	key       string
 	collector *usage.Collector
+	history   *calllog.Recorder
 	mux       *http.ServeMux
 }
 
-func newAdminServer(db *sql.DB, store *auth.Store, adminKey string, collector *usage.Collector) *adminServer {
-	s := &adminServer{db: db, store: store, key: strings.TrimSpace(adminKey), collector: collector, mux: http.NewServeMux()}
+func newAdminServer(db *sql.DB, store *auth.Store, adminKey string, collector *usage.Collector, history *calllog.Recorder) *adminServer {
+	s := &adminServer{db: db, store: store, key: strings.TrimSpace(adminKey), collector: collector, history: history, mux: http.NewServeMux()}
 	wrap := func(h http.HandlerFunc) http.HandlerFunc {
 		return s.requireSession(func(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(auth.WithPrincipal(r.Context(), auth.AdminPrincipal("console")))
@@ -62,6 +64,8 @@ func newAdminServer(db *sql.DB, store *auth.Store, adminKey string, collector *u
 	} else {
 		s.mux.HandleFunc("GET /admin/api/usage", wrap(http.NotFound))
 	}
+	s.mux.Handle("GET /admin/api/history", wrap(handleHistoryData(s.history)))
+	s.mux.Handle("GET /admin/api/history/usage", wrap(handleHistoryUsageData(s.history)))
 	return s
 }
 

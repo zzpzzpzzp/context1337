@@ -13,6 +13,7 @@ import (
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/wgpsec/context1337/internal/auth"
 	"github.com/wgpsec/context1337/internal/buildinfo"
+	"github.com/wgpsec/context1337/internal/calllog"
 	"github.com/wgpsec/context1337/internal/mcp/benchlog"
 	"github.com/wgpsec/context1337/internal/usage"
 )
@@ -20,6 +21,10 @@ import (
 // BenchLogger is an optional benchmark logger. When non-nil every tool call
 // is recorded (tool name, input, response size, item count, latency).
 var BenchLogger *benchlog.Logger
+
+// CallLog records every tool invocation (success or failure) to the call
+// history database. Set by main before the server starts; nil disables it.
+var CallLog *calllog.Recorder
 
 // ToolMode controls which set of tools the MCP server exposes.
 type ToolMode string
@@ -145,6 +150,11 @@ func wrapHandler[In any, Out any](fn func(context.Context, In) (Out, error)) gom
 		collector := usage.FromContext(ctx)
 		success := false
 		responseBytes := 0
+		responseItems := 0
+		var inputJSON []byte
+		if CallLog != nil || BenchLogger != nil {
+			inputJSON, _ = json.Marshal(input)
+		}
 		defer func() {
 			// A tool panic must fail this call, not the process: the service is
 			// remote and a malformed argument is caller-controlled input.
@@ -153,6 +163,7 @@ func wrapHandler[In any, Out any](fn func(context.Context, In) (Out, error)) gom
 				result, structured, err = nil, nil, fmt.Errorf("internal error")
 			}
 			collector.RecordTool(req.Params.Name, success, time.Since(start), responseBytes)
+			recordCall(ctx, req, start, success, err, responseBytes, responseItems, inputJSON)
 		}()
 
 		if !auth.FromContext(ctx).AllowsRead() {
@@ -167,6 +178,7 @@ func wrapHandler[In any, Out any](fn func(context.Context, In) (Out, error)) gom
 			return nil, nil, err
 		}
 		responseBytes = len(data)
+		responseItems = countItems(data)
 
 		if len(data) > maxResponseBytes {
 			return nil, nil, fmt.Errorf(
@@ -176,13 +188,11 @@ func wrapHandler[In any, Out any](fn func(context.Context, In) (Out, error)) gom
 		}
 
 		if BenchLogger != nil {
-			inputJSON, _ := json.Marshal(input)
-			items := countItems(data)
 			BenchLogger.Log(benchlog.Entry{
 				Tool:          req.Params.Name,
 				Input:         inputJSON,
 				ResponseBytes: len(data),
-				ResponseItems: items,
+				ResponseItems: responseItems,
 				DurationMs:    time.Since(start).Milliseconds(),
 			})
 		}
@@ -195,6 +205,58 @@ func wrapHandler[In any, Out any](fn func(context.Context, In) (Out, error)) gom
 		}, nil, nil
 	}
 }
+
+// recordCall writes one call-history row. It runs from the handler's deferred
+// bookkeeping so failures and forgeries (forbidden) are recorded too.
+func recordCall(ctx context.Context, req *gomcp.CallToolRequest, start time.Time, success bool, err error, responseBytes, responseItems int, inputJSON []byte) {
+	if CallLog == nil {
+		return
+	}
+	meta := usage.RequestMetaFromContext(ctx)
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	}
+	clientFamily := meta.ClientFamily
+	if clientFamily == "" {
+		clientFamily = usage.ClientFamily(headerOr(req, "User-Agent", ""))
+	}
+	remoteAddr := meta.RemoteAddr
+	if remoteAddr == "" {
+		remoteAddr = headerOr(req, "X-Forwarded-For", "")
+	}
+	CallLog.Record(calllog.Record{
+		Tool:          req.Params.Name,
+		OK:            success,
+		Error:         errStr,
+		DurationMs:    time.Since(start).Milliseconds(),
+		ResponseBytes: responseBytes,
+		ResponseItems: responseItems,
+		ArgJSON:       string(inputJSON),
+		PrincipalID:   auth.FromContext(ctx).ID,
+		ClientFamily:  clientFamily,
+		RemoteAddr:    remoteAddr,
+		ToolMode:      headerOr(req, "X-Tool-Mode", meta.ToolMode),
+		SessionID:     headerOr(req, "Mcp-Session-Id", meta.SessionID),
+		ReqID:         reqID(req),
+	})
+}
+
+// headerOr reads an HTTP header from the MCP request extra, falling back to the
+// value captured by the usage middleware.
+func headerOr(req *gomcp.CallToolRequest, name, fallback string) string {
+	if req.Extra != nil {
+		if v := req.Extra.Header.Get(name); v != "" {
+			return v
+		}
+	}
+	return fallback
+}
+
+// reqID is intentionally empty: go-sdk's ServerRequest exposes Session, Params
+// and Extra (HTTP headers) but not the JSON-RPC request id, so the column is
+// kept for a future transport-level capture rather than fabricated.
+func reqID(*gomcp.CallToolRequest) string { return "" }
 
 // countItems inspects JSON-encoded data for an "items" array and returns its
 // length. If the data is not an object or has no "items" key it returns 1
